@@ -1,0 +1,19 @@
+schema_version = "1.0.0"
+
+id = "pollinations_table_read"
+version = "1.0.0"
+name = "Table Read (Pollinations)"
+tagline = "Hear your script on the timeline with AI voices"
+maintainer = "TomDaCat"
+type = "add-on"
+website = "https://github.com/tomdacatto/pollinations-table-read"
+tags = ["Sequencer", "Animation"]
+blender_version_min = "4.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+network = "Generate voices with Pollinations and sign in"
+files = "Cache voice clips and save subtitles"
+
+[build]
+paths_exclude_pattern = ["__pycache__/", "/.git/", "/dist/", "/docs/", "test_*.py", "*.zip"]
