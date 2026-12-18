@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Table Read: hear your script on the timeline before anyone records it."""
 
+import math
 import os
 import queue
 import threading
-import time
 import webbrowser
 
+import aud
 import bpy
 
 from . import core
@@ -28,6 +29,12 @@ MODELS = [
     ("openai/tts-1-hd", "TTS 1 HD", "Clearer and costs more; runs on quest credit"),
 ]
 
+job = {"thread": None, "stop": None, "timer": None, "status": "", "code": "", "url": ""}
+
+
+def busy():
+    return job["thread"] is not None
+
 
 def preferences(context):
     return context.preferences.addons[__package__].preferences
@@ -47,60 +54,78 @@ def timeline(context):
     return getattr(context, "sequencer_scene", None) or context.scene
 
 
-class Voice(bpy.types.PropertyGroup):
-    who: bpy.props.StringProperty(name="Speaker")
-    voice: bpy.props.EnumProperty(name="Voice", items=[(v, v.title(), "") for v in core.VOICES])
+def forget_key():
+    try:
+        settings = bpy.context.preferences.addons[__package__].preferences
+    except KeyError:
+        return
+    settings.api_key = ""
+    bpy.context.preferences.is_dirty = True
 
 
-class TableReadPreferences(bpy.types.AddonPreferences):
-    bl_idname = __package__
-    api_key: bpy.props.StringProperty(name="Pollinations key", subtype="PASSWORD")
-
-    def draw(self, context):
-        self.layout.prop(self, "api_key")
-        self.layout.label(text="Filled in by Sign in. Revoke it any time at enter.pollinations.ai")
+def failed(error):
+    job["status"] = str(error)
+    if getattr(error, "status", 0) == 401:
+        forget_key()
 
 
-class Job:
-    """One background task. Its result is collected on Blender's main thread."""
-
-    active = None
-    status = ""
-    code = ""
-
-    @classmethod
-    def run(cls, work, done, label):
-        cls.status = label
-        if bpy.app.background:  # no event loop to wait in
-            done(work())
-            return
-        results = queue.Queue()
-
-        def target():
+def finish_job(done, ok, value):
+    job["thread"] = None
+    job["stop"] = None
+    job["code"] = ""
+    job["url"] = ""
+    if ok:
+        if value is not None:
             try:
-                results.put((True, work()))
+                done(value)
             except Exception as error:  # shown in the panel
-                results.put((False, str(error)))
+                failed(error)
+    else:
+        failed(value)
+    redraw()
 
-        def collect():
-            if results.empty():
-                redraw()
-                return 0.2
-            ok, value = results.get()
-            cls.active = None
-            if ok:
-                try:
-                    done(value)
-                except Exception as error:
-                    cls.status = str(error)
-            else:
-                cls.status = value
+
+def run_job(work, done, label):
+    job["status"] = label
+    if bpy.app.background:  # scripting semantics: background operators finish before returning
+        stop = threading.Event()
+        job["stop"] = stop
+        try:
+            value = work(stop)
+        except Exception as error:
+            finish_job(done, False, error)
+        else:
+            finish_job(done, True, value)
+        return
+    start_thread(work, done, label)
+
+
+def start_thread(work, done, label):
+    job["status"] = label
+    results = queue.Queue()
+    stop = threading.Event()
+
+    def target():
+        try:
+            results.put((True, work(stop)))
+        except Exception as error:  # shown in the panel
+            results.put((False, error))
+
+    def collect():
+        if results.empty():
             redraw()
-            return None
+            return 0.2
+        ok, value = results.get()
+        finish_job(done, ok, value)
+        return None
 
-        cls.active = threading.Thread(target=target, daemon=True)
-        cls.active.start()
-        bpy.app.timers.register(collect, first_interval=0.2)
+    thread = threading.Thread(target=target, daemon=True)
+    job["thread"] = thread
+    job["stop"] = stop
+    job["timer"] = collect
+    # Persistent because opening another .blend must not drop completion collection.
+    bpy.app.timers.register(collect, first_interval=0.2, persistent=True)
+    thread.start()
 
 
 def redraw():
@@ -112,8 +137,40 @@ def redraw():
 def online(operator):
     if bpy.app.online_access:
         return True
-    operator.report({"ERROR"}, "Turn on Preferences > System > Network > Allow Online Access")
+    operator.report({"ERROR"}, "Turn on Edit > Preferences > System > Network > Allow Online Access")
     return False
+
+
+class Voice(bpy.types.PropertyGroup):
+    who: bpy.props.StringProperty(name="Speaker")
+    voice: bpy.props.EnumProperty(name="Voice", items=[(v, v.title(), "") for v in core.VOICES])
+
+
+class TableReadPreferences(bpy.types.AddonPreferences):
+    bl_idname = __package__
+    api_key: bpy.props.StringProperty(name="Pollinations key", subtype="PASSWORD")
+
+    def draw(self, context):
+        layout = self.layout
+        layout.label(text="Signed in" if self.api_key else "Not signed in")
+        row = layout.row(align=True)
+        row.operator("tableread.sign_in")
+        if self.api_key:
+            row.operator("tableread.sign_out")
+        layout.label(text="The key is kept in Blender's preferences file")
+        layout.label(text="Revoke it any time at enter.pollinations.ai")
+
+
+def read_cast(scene):
+    text = scene.table_read_script
+    lines, problems = core.parse_script(text.as_string() if text else "")
+    chosen = {item.who: item.voice for item in scene.table_read_cast}
+    voices = core.cast(lines, chosen)
+    scene.table_read_cast.clear()
+    for who in dict.fromkeys(line["who"] for line in lines):
+        item = scene.table_read_cast.add()
+        item.who, item.voice = who, voices[who]
+    return lines, problems
 
 
 class TABLEREAD_OT_new_script(bpy.types.Operator):
@@ -136,19 +193,15 @@ class TABLEREAD_OT_cast(bpy.types.Operator):
     bl_label = "Read the cast"
     bl_description = "List the speakers in the script so you can choose their voices"
 
+    @classmethod
+    def poll(cls, context):
+        if timeline(context).table_read_script:
+            return True
+        cls.poll_message_set("Choose or create a script first")
+        return False
+
     def execute(self, context):
-        scene = timeline(context)
-        text = scene.table_read_script
-        if not text:
-            self.report({"ERROR"}, "Choose or create a script first")
-            return {"CANCELLED"}
-        lines, problems = core.parse_script(text.as_string())
-        chosen = {item.who: item.voice for item in scene.table_read_cast}
-        voices = core.cast(lines, chosen)
-        scene.table_read_cast.clear()
-        for who in dict.fromkeys(line["who"] for line in lines):
-            item = scene.table_read_cast.add()
-            item.who, item.voice = who, voices[who]
+        _lines, problems = read_cast(timeline(context))
         if problems:
             self.report({"WARNING"}, problems[0])
         return {"FINISHED"}
@@ -159,80 +212,128 @@ class TABLEREAD_OT_generate(bpy.types.Operator):
     bl_label = "Voice the script"
     bl_description = "Generate each line and lay it on the timeline. Unchanged lines are not generated again"
 
+    @classmethod
+    def poll(cls, context):
+        if busy():
+            cls.poll_message_set("Wait for the running job to finish, or cancel it")
+            return False
+        if not timeline(context).table_read_script:
+            cls.poll_message_set("Choose or create a script first")
+            return False
+        return True
+
     def execute(self, context):
         scene = timeline(context)
         key = preferences(context).api_key
-        if Job.active:
-            return {"CANCELLED"}
         if not key:
             self.report({"ERROR"}, "Sign in first")
             return {"CANCELLED"}
-        if bpy.ops.tableread.cast() != {"FINISHED"}:
-            return {"CANCELLED"}
-        lines, problems = core.parse_script(scene.table_read_script.as_string())
+        lines, problems = read_cast(scene)
         if problems or not lines:
             self.report({"ERROR"}, problems[0] if problems else "The script has no lines")
             return {"CANCELLED"}
-        if any(line["at"] and not line["at"].isdigit() and line["at"] not in scene.timeline_markers for line in lines):
-            self.report({"ERROR"}, "A line points to a timeline marker that does not exist")
+        missing = core.missing_markers(lines, [marker.name for marker in scene.timeline_markers])
+        if missing:
+            line = next(item for item in lines if item["at"] == missing[0])
+            self.report({"ERROR"}, f"Line {line['number']}: there is no marker called '{missing[0]}'")
             return {"CANCELLED"}
-        workspace = context.workspace
-        if workspace and hasattr(workspace, "sequencer_scene") and not workspace.sequencer_scene:
-            workspace.sequencer_scene = scene  # so the new strips are on screen
+
         model = scene.table_read_model
         voices = {item.who: item.voice for item in scene.table_read_cast}
         folder = cache_folder()
         takes = [(line, voices[line["who"]]) for line in lines]
         paths = [core.cache_path(folder, model, voice, line["text"]) for line, voice in takes]
-        missing = sum(not os.path.exists(path) for path in paths)
-        if missing and not online(self):
+        if any(not core.is_cached(path) for path in paths) and not online(self):
             return {"CANCELLED"}
+        workspace = context.workspace
+        if workspace and hasattr(workspace, "sequencer_scene") and not workspace.sequencer_scene:
+            workspace.sequencer_scene = scene  # so the new strips are on screen
+        scene_uid = scene.session_uid  # the scene itself must not cross into the worker
 
-        def work():
+        def work(stop):
             made = 0
             for index, ((line, voice), path) in enumerate(zip(takes, paths), 1):
-                Job.status = f"Voicing line {index} of {len(takes)}"
+                if stop.is_set():
+                    job["status"] = (
+                        f"Cancelled after {made} lines. They are saved and will not be paid for again"
+                    )
+                    return None
+                job["status"] = f"Voicing line {index} of {len(takes)}"
                 made += core.speak(key, model, voice, line["text"], path)
+            if stop.is_set():
+                job["status"] = f"Cancelled after {made} lines. They are saved and will not be paid for again"
+                return None
             return made
 
         def done(made):
+            scene = next((item for item in bpy.data.scenes if item.session_uid == scene_uid), None)
+            if scene is None:
+                raise RuntimeError(
+                    "The scene was closed. Voice the script again; saved lines are not paid for twice"
+                )
             lay_out(scene, lines, paths, made)
 
-        Job.run(work, done, f"Voicing {len(lines)} lines")
+        run_job(work, done, f"Voicing {len(lines)} lines")
         return {"FINISHED"}
 
 
 def lay_out(scene, lines, paths, made):
     """Replace the last read with sound strips in script order."""
-    editor = scene.sequence_editor or scene.sequence_editor_create()
-    strips = strips_of(editor)
-    for strip in [s for s in strips if s.name.startswith(STRIP_PREFIX)]:
-        strips.remove(strip)
+    missing = core.missing_markers(lines, [marker.name for marker in scene.timeline_markers])
+    if missing:
+        line = next(item for item in lines if item["at"] == missing[0])
+        raise ValueError(f"Line {line['number']}: there is no marker called '{missing[0]}'")
 
     fps = scene.render.fps / scene.render.fps_base
-    loaded = []
+    durations = []
     for line, path in zip(lines, paths):
-        # Added at the start to learn its length, then moved into place.
-        strip = strips.new_sound(f"{STRIP_PREFIX}{line['who']} {line['number']}", path, CHANNEL, scene.frame_start)
-        loaded.append(strip)
-    durations = [int(strip.frame_final_duration) for strip in loaded]
+        try:
+            sound = aud.Sound(path)
+            # aud counts samples; converting through the scene rate matches the strip duration.
+            frames = math.ceil(sound.length / sound.specs[0] * fps)
+        except aud.error:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            raise ValueError(
+                f"Line {line['number']}: the saved audio could not be read and was removed. Voice the script again"
+            ) from None
+        durations.append(frames)
+
     markers = {marker.name: marker.frame for marker in scene.timeline_markers}
     placed, overlaps = core.place(lines, durations, markers, scene.frame_start, fps)
 
+    editor = scene.sequence_editor or scene.sequence_editor_create()
+    strips = strips_of(editor)
+    for strip in [item for item in strips if item.name.startswith(STRIP_PREFIX)]:
+        strips.remove(strip)
+
     speakers = list(dict.fromkeys(line["who"] for line in lines))
-    for strip, line, (start, _end) in zip(loaded, lines, placed):
-        strip.frame_start = start
-        strip.channel = CHANNEL + speakers.index(line["who"])  # one track per speaker
+    created = []
+    try:
+        for line, path, (start, _end) in zip(lines, paths, placed):
+            channel = CHANNEL + speakers.index(line["who"])
+            strip = strips.new_sound(f"{STRIP_PREFIX}{line['who']} {line['number']}", path, channel, start)
+            created.append(strip)
+            # Assigning the channel makes Blender move a genuine overlap onto a free track;
+            # new_sound alone leaves overlaps on one channel.
+            strip.channel = channel
+    except Exception:
+        for strip in created:
+            strips.remove(strip)
+        raise
+
     last = max(end for _start, end in placed)
     if last > scene.frame_end:
         scene.frame_end = last
     scene["table_read_subtitles"] = core.srt(lines, placed, fps, scene.frame_start)
-    scene.sync_mode = "AUDIO_SYNC"
+    scene.sync_mode = "AUDIO_SYNC"  # sound only plays with audio sync
 
     seconds = (last - scene.frame_start) / fps
-    Job.status = f"{len(lines)} lines, {seconds:.1f} s. {made} generated, {len(lines) - made} reused"
+    job["status"] = f"{len(lines)} lines, {seconds:.1f} s. {made} generated, {len(lines) - made} reused"
     if overlaps:
-        Job.status += f". Talks over the line before: script line {', '.join(map(str, overlaps))}"
+        job["status"] += f". Talks over an earlier line: script line {', '.join(map(str, overlaps))}"
 
 
 class TABLEREAD_OT_subtitles(bpy.types.Operator):
@@ -243,19 +344,27 @@ class TABLEREAD_OT_subtitles(bpy.types.Operator):
     filepath: bpy.props.StringProperty(subtype="FILE_PATH")
     filter_glob: bpy.props.StringProperty(default="*.srt", options={"HIDDEN"})
 
+    @classmethod
+    def poll(cls, context):
+        if "table_read_subtitles" in timeline(context):
+            return True
+        cls.poll_message_set("Voice the script first")
+        return False
+
     def invoke(self, context, event):
         self.filepath = bpy.path.abspath("//table-read.srt") if bpy.data.filepath else "table-read.srt"
         context.window_manager.fileselect_add(self)
         return {"RUNNING_MODAL"}
 
     def execute(self, context):
-        subtitles = timeline(context).get("table_read_subtitles")
-        if not subtitles:
-            self.report({"ERROR"}, "Voice the script first")
+        path = bpy.path.ensure_ext(self.filepath, ".srt")
+        try:
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(timeline(context)["table_read_subtitles"])
+        except OSError as error:
+            self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
-        with open(self.filepath, "w", encoding="utf-8") as handle:
-            handle.write(subtitles)
-        self.report({"INFO"}, f"Saved {self.filepath}")
+        self.report({"INFO"}, f"Saved {path}")
         return {"FINISHED"}
 
 
@@ -264,34 +373,40 @@ class TABLEREAD_OT_sign_in(bpy.types.Operator):
     bl_label = "Sign in with Pollinations"
     bl_description = "Approve in your browser. You set the budget, and lines are paid from your own balance"
 
-    def execute(self, context):
-        if not online(self) or Job.active:
-            return {"CANCELLED"}
-        try:
-            code = core.start_login([name for name, _label, _about in MODELS])
-        except core.ApiError as error:
-            self.report({"ERROR"}, str(error))
-            return {"CANCELLED"}
-        webbrowser.open(code["verification_uri_complete"])
-        Job.code = code["user_code"]
-        settings = preferences(context)
+    @classmethod
+    def poll(cls, context):
+        if busy():
+            cls.poll_message_set("Wait for the running job to finish, or cancel it")
+            return False
+        return True
 
-        def work():
-            deadline = time.monotonic() + code["expires_in"]
-            while time.monotonic() < deadline:
-                time.sleep(code["interval"])
-                key = core.poll_login(code["device_code"])
-                if key:
-                    return key
-            raise core.ApiError("The sign-in code expired. Try again")
+    def execute(self, context):
+        if not online(self):
+            return {"CANCELLED"}
+        models = [name for name, _label, _about in MODELS]
+
+        def work(stop):
+            code = core.start_login(models)
+            url = code["verification_uri_complete"]
+            job["code"] = code["user_code"]
+            job["url"] = url
+            webbrowser.open(url)
+            key = core.wait_for_key(code, stop)
+            if key is None:
+                job["status"] = "Sign-in cancelled"
+                return None
+            return key
 
         def done(key):
+            try:
+                settings = bpy.context.preferences.addons[__package__].preferences
+            except KeyError:
+                raise RuntimeError("The add-on was disabled. Sign in again") from None
             settings.api_key = key
             bpy.context.preferences.is_dirty = True
-            Job.code = ""
-            Job.status = "Signed in"
+            job["status"] = "Signed in"
 
-        Job.run(work, done, "Waiting for you to approve in the browser")
+        run_job(work, done, "Waiting for you to approve in the browser")
         return {"FINISHED"}
 
 
@@ -302,7 +417,22 @@ class TABLEREAD_OT_sign_out(bpy.types.Operator):
     def execute(self, context):
         preferences(context).api_key = ""
         bpy.context.preferences.is_dirty = True
-        Job.status = ""
+        job["status"] = ""
+        return {"FINISHED"}
+
+
+class TABLEREAD_OT_cancel(bpy.types.Operator):
+    bl_idname = "tableread.cancel"
+    bl_label = "Cancel"
+    bl_description = "Cancel the running job"
+
+    @classmethod
+    def poll(cls, context):
+        return busy()
+
+    def execute(self, context):
+        job["stop"].set()
+        job["status"] = "Cancelling"
         return {"FINISHED"}
 
 
@@ -317,12 +447,13 @@ class TABLEREAD_PT_panel(bpy.types.Panel):
         scene = timeline(context)
         if not preferences(context).api_key:
             layout.operator(TABLEREAD_OT_sign_in.bl_idname, icon="URL")
-            if Job.code:
-                layout.label(text=f"Code: {Job.code}")
         else:
             row = layout.row()
             row.label(text="Signed in", icon="CHECKMARK")
             row.operator(TABLEREAD_OT_sign_out.bl_idname)
+        if job["url"]:
+            layout.label(text=f"Code: {job['code']}")
+            layout.operator("wm.url_open", text="Open the sign-in page").url = job["url"]
 
         row = layout.row(align=True)
         row.prop(scene, "table_read_script", text="")
@@ -339,12 +470,13 @@ class TABLEREAD_PT_panel(bpy.types.Panel):
             line.prop(item, "voice", text="")
 
         column = layout.column()
-        column.enabled = Job.active is None
         column.scale_y = 1.4
         column.operator(TABLEREAD_OT_generate.bl_idname, icon="PLAY_SOUND")
+        if busy():
+            layout.operator(TABLEREAD_OT_cancel.bl_idname, icon="CANCEL")
         layout.operator(TABLEREAD_OT_subtitles.bl_idname, icon="EXPORT")
-        if Job.status:
-            for part in Job.status.split(". "):
+        if job["status"]:
+            for part in job["status"].split(". "):
                 layout.label(text=part)
 
 
@@ -357,6 +489,7 @@ classes = (
     TABLEREAD_OT_subtitles,
     TABLEREAD_OT_sign_in,
     TABLEREAD_OT_sign_out,
+    TABLEREAD_OT_cancel,
     TABLEREAD_PT_panel,
 )
 
@@ -370,6 +503,12 @@ def register():
 
 
 def unregister():
+    if job["stop"] is not None:
+        job["stop"].set()
+    if job["timer"] is not None and bpy.app.timers.is_registered(job["timer"]):
+        bpy.app.timers.unregister(job["timer"])
+    job.clear()
+    job.update({"thread": None, "stop": None, "timer": None, "status": "", "code": "", "url": ""})
     for name in ("table_read_script", "table_read_cast", "table_read_model"):
         delattr(bpy.types.Scene, name)
     for cls in reversed(classes):

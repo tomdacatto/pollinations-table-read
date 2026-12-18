@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 
@@ -16,10 +17,27 @@ VOICES = ("nova", "onyx", "shimmer", "echo", "fable", "alloy")
 LINE = re.compile(r"^(?:@(?P<at>\S+)\s+)?(?P<who>[^:#@][^:]{0,30}):\s*(?P<text>.+)$")
 # "Pause 1.5" on a line of its own leaves that many seconds of silence.
 PAUSE = re.compile(r"^pause\s+(\d+(?:\.\d+)?)$", re.IGNORECASE)
+FRAME = re.compile(r"^[0-9]+$")
+
+HINTS = {
+    401: "Pollinations rejected your key: it was revoked or has expired. You are signed out, so sign in again",
+    402: "Your Pollinations balance or this key's budget is used up",
+    403: "This key may not use this model. Sign in again and keep the audio models ticked on the consent screen",
+    429: "Pollinations is rate limiting you. Wait a minute, then voice the script again; saved lines are not paid for twice",
+}
+
+FRIENDLY = {
+    "expired_token": "The sign-in code expired. Try again",
+    "access_denied": "Sign-in was declined in the browser",
+    "invalid_grant": "Pollinations did not recognise this sign-in code. Try again",
+}
 
 
 class ApiError(Exception):
-    pass
+    def __init__(self, message, status=0, reason=""):
+        super().__init__(message)
+        self.status = status
+        self.reason = reason
 
 
 def parse_script(source):
@@ -37,41 +55,55 @@ def parse_script(source):
         if not match:
             problems.append(f"Line {number} is not 'NAME: what they say'")
             continue
+        anchor = match["at"]
+        if anchor and FRAME.match(anchor):
+            anchor = int(anchor)
         lines.append({
             "number": number,
             "who": match["who"].strip().upper(),
             "text": match["text"].strip(),
-            "at": match["at"],
+            "at": anchor,
             "pause": pause,
         })
         pause = 0.0
     return lines, problems
 
 
+def missing_markers(lines, names):
+    """Marker anchors used by the script but absent from the scene, in first-use order."""
+    missing = []
+    for line in lines:
+        at = line["at"]
+        if isinstance(at, str) and at not in names and at not in missing:
+            missing.append(at)
+    return missing
+
+
 def cast(lines, chosen=None):
     """Give each speaker a voice, keeping any already chosen."""
-    voices = dict(chosen or {})
-    for line in lines:
-        if line["who"] not in voices:
+    speakers = list(dict.fromkeys(line["who"] for line in lines))
+    voices = {who: (chosen or {})[who] for who in speakers if who in (chosen or {})}
+    for who in speakers:
+        if who not in voices:
             taken = list(voices.values())
-            voices[line["who"]] = min(VOICES, key=lambda voice: (taken.count(voice), VOICES.index(voice)))
+            voices[who] = min(VOICES, key=lambda voice: (taken.count(voice), VOICES.index(voice)))
     return voices
 
 
 def place(lines, durations, markers, start_frame, fps, gap=0.35):
-    """Start and end frames for each line, and the lines that talk over the one before."""
+    """Start and end frames for each line, and the lines that talk over an earlier one."""
     placed, overlaps, cursor = [], [], start_frame
     for line, duration in zip(lines, durations):
         at = line["at"]
         if at is None:
             start = cursor + round(line["pause"] * fps) if placed else start_frame + round(line["pause"] * fps)
-        elif at.isdigit():
-            start = int(at)
+        elif isinstance(at, int):
+            start = at
         elif at in markers:
             start = markers[at]
         else:
             raise ValueError(f"Line {line['number']}: there is no marker called '{at}'")
-        if placed and start < placed[-1][1]:
+        if placed and start < max(end for _start, end in placed):
             overlaps.append(line["number"])
         end = start + duration
         placed.append((start, end))
@@ -100,6 +132,10 @@ def cache_path(folder, model, voice, text):
     return os.path.join(folder, f"{digest}.mp3")
 
 
+def is_cached(path):
+    return os.path.exists(path) and os.path.getsize(path) > 0
+
+
 def _request(url, key=None, payload=None, timeout=120):
     headers = {"User-Agent": "pollinations-table-read/1.0"}
     if key:
@@ -113,22 +149,31 @@ def _request(url, key=None, payload=None, timeout=120):
             return response.read()
     except urllib.error.HTTPError as error:
         body = error.read().decode("utf-8", "replace")
+        error.close()
         try:
             parsed = json.loads(body)
         except ValueError:
             parsed = {}
         detail = parsed.get("error")
-        message = detail.get("message") if isinstance(detail, dict) else detail
-        raise ApiError(f"{error.code}: {message or body[:200]}") from None
+        if isinstance(detail, dict):
+            reason = detail.get("message") or ""
+        else:
+            reason = detail or ""
+        message = HINTS.get(error.code)
+        if message is None:
+            message = f"{error.code}: {reason or body[:200]}"
+        raise ApiError(message, error.code, reason) from None
     except (urllib.error.URLError, TimeoutError) as error:
         raise ApiError(f"Could not reach Pollinations: {error}") from None
 
 
 def speak(key, model, voice, text, path):
     """Write the spoken line to `path`, unless it is already there."""
-    if os.path.exists(path) and os.path.getsize(path) > 0:
+    if is_cached(path):
         return False
     audio = _request(f"{GEN}/v1/audio/speech", key, {"model": model, "voice": voice, "input": text})
+    if not audio:
+        raise ApiError("Pollinations returned no audio")
     partial = path + ".part"
     with open(partial, "wb") as handle:
         handle.write(audio)
@@ -138,20 +183,32 @@ def speak(key, model, voice, text, path):
 
 def start_login(models):
     """Device sign-in: the user approves in the browser and pays from their own balance."""
-    return json.loads(_request(f"{ENTER}/api/device/code", payload={
+    code = json.loads(_request(f"{ENTER}/api/device/code", payload={
         "scope": "usage",
         "models": models,
         "budget": 2,
         "expiry": 30,
     }, timeout=20))
+    if not code["verification_uri_complete"].startswith(ENTER + "/"):
+        raise ApiError("Pollinations sent an unexpected sign-in address")
+    return code
 
 
-def poll_login(device_code):
-    """The key once approved, None while waiting. Raises when the code is refused or expired."""
-    try:
-        answer = _request(f"{ENTER}/api/device/token", payload={"device_code": device_code}, timeout=20)
-    except ApiError as error:
-        if "authorization_pending" in str(error):
-            return None
-        raise
-    return json.loads(answer)["access_token"]
+def wait_for_key(code, stop):
+    """Poll for the approved key until it is approved, refused, expired or cancelled."""
+    interval = max(code.get("interval", 10), 1)
+    deadline = time.monotonic() + code["expires_in"]
+    while not stop.wait(interval):
+        if time.monotonic() >= deadline:
+            raise ApiError("The sign-in code expired. Try again")
+        try:
+            answer = _request(f"{ENTER}/api/device/token", payload={"device_code": code["device_code"]}, timeout=20)
+            return json.loads(answer)["access_token"]
+        except ApiError as error:
+            if error.reason == "slow_down":
+                interval += 5
+            elif error.reason == "authorization_pending" or error.status == 0:
+                pass
+            else:
+                raise ApiError(FRIENDLY.get(error.reason, str(error))) from None
+    return None

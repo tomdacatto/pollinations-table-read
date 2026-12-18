@@ -16,4 +16,4 @@ network = "Generate voices with Pollinations and sign in"
 files = "Cache voice clips and save subtitles"
 
 [build]
-paths_exclude_pattern = ["__pycache__/", "/.git/", "/dist/", "/docs/", "test_*.py", "*.zip"]
+paths_exclude_pattern = ["__pycache__/", "/.git/", ".gitattributes", ".gitignore", "/dist/", "/docs/", "/tests/", "test_*.py", "*.zip"]
