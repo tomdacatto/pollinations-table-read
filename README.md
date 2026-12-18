@@ -1,6 +1,6 @@
 # Table Read for Blender
 
-[![Built with pollinations.ai](https://img.shields.io/badge/Built%20with-pollinations.ai-ffb347)](https://pollinations.ai)
+[![Made with pollinations.ai](https://raw.githubusercontent.com/pollinations/pollinations/main/packages/ui/src/brand/badge-made-with.svg)](https://pollinations.ai/?ref=badge)
 
 Hear your script on the timeline before anyone records it. Write dialogue as `NAME: line`, press one button, and Blender lays AI voices on the Video Sequencer, one track per speaker, timed from the script. Made for animators who need a temporary dialogue track to block shots against.
 
