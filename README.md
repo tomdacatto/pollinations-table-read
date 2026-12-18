@@ -4,6 +4,8 @@
 
 Hear your script on the timeline before anyone records it. Write dialogue as `NAME: line`, press one button, and Blender lays AI voices on the Video Sequencer, one track per speaker, timed from the script. Made for animators who need a temporary dialogue track to block shots against.
 
+![Table Read in Blender's Video Sequencer: four voiced strips on two tracks, the cast panel and the timeline marker "door"](docs/screenshot.png)
+
 ## What it does
 
 - **Script to timeline.** A Blender text block like `MIRA: Did you hear that?` becomes one sound strip per line, in order.
@@ -31,6 +33,6 @@ Press **Sign in with Pollinations**. Your browser opens an approval page for a k
 - Device sign-in with limits: `start_login` and `poll_login` in [core.py](core.py)
 - Headless Blender smoke test: [tests/blender_smoke.py](tests/blender_smoke.py), run with [tests/run_blender.py](tests/run_blender.py)
 - Tested on Blender 5.2.2 LTS: extension validate and build are clean; a live run generated four lines with `openai/tts-1`, a second run reused all four, and subtitles and an audio mixdown were produced. The manifest says Blender 4.2 or newer, but only 5.2 was run.
-- There is no screenshot of the interface yet.
+- Screenshot: [docs/screenshot.png](docs/screenshot.png), made with [tests/make_screenshot.py](tests/make_screenshot.py) on Blender 5.2.2 (the splash screen was still open).
 
 GPL-3.0-or-later.
