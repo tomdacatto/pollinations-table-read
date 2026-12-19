@@ -1,4 +1,5 @@
 # Opens Blender's interface on a sample read and saves a screenshot.
+# Turn the splash off first in that profile (View > Show Splash) so it is not in the picture.
 # BLENDER_USER_RESOURCES=<profile with the extension installed and the lines already cached> \
 #   blender --python tests/make_screenshot.py -- <out.png>
 import sys

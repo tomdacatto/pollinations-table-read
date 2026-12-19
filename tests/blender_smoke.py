@@ -338,6 +338,23 @@ def case_corrupt_cache(mod):
     require(state["speech_calls"] == before + 1, "corrupt line was not regenerated exactly once")
 
 
+def case_own_strips_and_real_lengths(mod):
+    set_script("A: one\nB: two\nA: three")
+    bpy.ops.tableread.generate()
+    strips = mod.strips_of(scene().sequence_editor)
+    made = sorted((item for item in strips if item.get(mod.STRIP_MARK)), key=lambda item: item.frame_start)
+    require(len(made) == 3, "expected three strips made by the add-on")
+    # A strip the user made, even one that borrows the add-on's name prefix, must survive.
+    mine = strips.new_sound("tr:mine", made[0].sound.filepath, 40, 500)
+    bpy.ops.tableread.generate()
+    require(mine.name in [item.name for item in strips], "a strip the user made was removed")
+    made = sorted((item for item in strips if item.get(mod.STRIP_MARK)), key=lambda item: item.frame_start)
+    require(len(made) == 3, "strips made by the add-on were not replaced")
+    gaps = {made[n + 1].frame_start - (made[n].frame_start + mod.strip_length(made[n])) for n in range(2)}
+    require(len(gaps) == 1 and gaps.pop() == round(0.35 * scene().render.fps / scene().render.fps_base), "gap between lines drifted from the real strip length")
+    strips.remove(mine)
+
+
 def case_cast(mod):
     script = "\n".join(f"S{n}: line {n}" for n in range(1, 8))
     set_script(script)
@@ -482,6 +499,7 @@ def online_cases(mod):
     run_case("script errors", lambda: case_script_errors(mod))
     run_case("401 forgets key", lambda: case_401_forgets_key(mod))
     run_case("corrupt cache", lambda: case_corrupt_cache(mod))
+    run_case("own strips and real lengths", lambda: case_own_strips_and_real_lengths(mod))
     run_case("cast", lambda: case_cast(mod))
     run_case("subtitles", lambda: case_subtitles(mod))
     run_case("threaded jobs", lambda: case_threaded_jobs(mod))

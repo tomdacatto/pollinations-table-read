@@ -47,7 +47,7 @@ def main():
         print("expected exactly one built zip")
         return 1
     names = set(zipfile.ZipFile(zips[0]).namelist())
-    if names != {"blender_manifest.toml", "__init__.py", "core.py"}:
+    if names != {"blender_manifest.toml", "__init__.py", "core.py", "LICENSE", "README.md"}:
         print("unexpected zip contents: " + repr(sorted(names)))
         return 1
     code, out = tee([blender, "-b", "--factory-startup", "--command", "extension", "install-file",

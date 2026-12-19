@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Table Read: hear your script on the timeline before anyone records it."""
 
-import math
 import os
 import queue
 import threading
@@ -14,6 +13,8 @@ from . import core
 
 SCRIPT_NAME = "Table Read"
 STRIP_PREFIX = "tr:"
+STRIP_MARK = "table_read"  # custom property on every strip the add-on creates
+MEASURE_CHANNEL = 128  # the last channel, used only to read a clip's length
 CHANNEL = 8
 EXAMPLE = """# One line each: NAME: what they say
 # Start a line at a frame (@120) or at a timeline marker (@door).
@@ -42,6 +43,11 @@ def preferences(context):
 
 def cache_folder():
     return bpy.utils.extension_path_user(__package__, path="voices", create=True)
+
+
+def strip_length(strip):
+    # `duration` replaced `frame_final_duration`, which Blender 6 removes.
+    return int(strip.duration if hasattr(strip, "duration") else strip.frame_final_duration)
 
 
 def strips_of(editor):
@@ -285,13 +291,19 @@ def lay_out(scene, lines, paths, made):
         raise ValueError(f"Line {line['number']}: there is no marker called '{missing[0]}'")
 
     fps = scene.render.fps / scene.render.fps_base
+    editor = scene.sequence_editor or scene.sequence_editor_create()
+    strips = strips_of(editor)
+    # Only strips this add-on made are replaced; a strip the user made, or renamed, is left alone.
+    for strip in [item for item in strips if item.get(STRIP_MARK)]:
+        strips.remove(strip)
+
     durations = []
     for line, path in zip(lines, paths):
         try:
-            sound = aud.Sound(path)
-            # aud counts samples; converting through the scene rate matches the strip duration.
-            frames = math.ceil(sound.length / sound.specs[0] * fps)
-        except aud.error:
+            aud.Sound(path).length  # Blender turns an unreadable file into a one-frame strip
+            # Blender's own length for the strip, so a line ends exactly where its strip ends.
+            probe = strips.new_sound("tr:measure", path, MEASURE_CHANNEL, scene.frame_start)
+        except (aud.error, RuntimeError):
             try:
                 os.remove(path)
             except OSError:
@@ -299,15 +311,11 @@ def lay_out(scene, lines, paths, made):
             raise ValueError(
                 f"Line {line['number']}: the saved audio could not be read and was removed. Voice the script again"
             ) from None
-        durations.append(frames)
+        durations.append(strip_length(probe))
+        strips.remove(probe)
 
     markers = {marker.name: marker.frame for marker in scene.timeline_markers}
     placed, overlaps = core.place(lines, durations, markers, scene.frame_start, fps)
-
-    editor = scene.sequence_editor or scene.sequence_editor_create()
-    strips = strips_of(editor)
-    for strip in [item for item in strips if item.name.startswith(STRIP_PREFIX)]:
-        strips.remove(strip)
 
     speakers = list(dict.fromkeys(line["who"] for line in lines))
     created = []
@@ -315,6 +323,7 @@ def lay_out(scene, lines, paths, made):
         for line, path, (start, _end) in zip(lines, paths, placed):
             channel = CHANNEL + speakers.index(line["who"])
             strip = strips.new_sound(f"{STRIP_PREFIX}{line['who']} {line['number']}", path, channel, start)
+            strip[STRIP_MARK] = 1
             created.append(strip)
             # Assigning the channel makes Blender move a genuine overlap onto a free track;
             # new_sound alone leaves overlaps on one channel.
